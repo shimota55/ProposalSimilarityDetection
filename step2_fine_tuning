@@ -1,0 +1,192 @@
+import os
+import pandas as pd
+from sentence_transformers import SentenceTransformer, InputExample, losses
+from torch.utils.data import DataLoader
+
+# =========================
+# 1) Paths and Settings
+# =========================
+TRAINING_DATA_PATH = "data/project_similarity_pairs_real_2000.csv"
+PROJECTS_DATA_PATH = "data/projects_dataset_3000_structured_best.csv"
+
+BASE_MODEL = "all-mpnet-base-v2"
+OUTPUT_MODEL_PATH = "model/fine_tuned_model_v5"
+
+BATCH_SIZE = 16
+EPOCHS = 3
+WARMUP_STEPS = 100
+
+REQUIRED_PAIR_COLUMNS = [
+    "pair_id",
+    "domain",
+    "anchor_id",
+    "candidate_id",
+    "anchor_text",
+    "candidate_text",
+    "label",
+    "pair_type",
+    "split",
+]
+
+# =========================
+# 2) Helper Functions
+# =========================
+def validate_required_columns(df, required_columns):
+    missing = [col for col in required_columns if col not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+
+
+def build_examples(df):
+    examples = []
+    for _, row in df.iterrows():
+        examples.append(
+            InputExample(
+                texts=[str(row["anchor_text"]), str(row["candidate_text"])],
+                label=float(row["label"]),
+            )
+        )
+    return examples
+
+
+def validate_labels(df):
+    valid_labels = {0, 1}
+    found_labels = set(df["label"].dropna().astype(int).unique())
+
+    if not found_labels.issubset(valid_labels):
+        raise ValueError(
+            f"Invalid labels found: {found_labels}. Labels must be only 0 or 1."
+        )
+
+
+def validate_splits(df):
+    valid_splits = {"train", "val", "test"}
+    found_splits = set(df["split"].dropna().astype(str).str.strip().unique())
+
+    if not found_splits.issubset(valid_splits):
+        raise ValueError(
+            f"Invalid split values found: {found_splits}. Allowed values: {valid_splits}"
+        )
+
+    if "train" not in found_splits:
+        raise ValueError("No 'train' split found in pairs file.")
+
+
+def validate_same_domain_pairs(pairs_df, projects_df):
+    # Clean IDs and domains
+    projects_df["project_id"] = projects_df["project_id"].astype(str).str.strip()
+    projects_df["domain"] = projects_df["domain"].astype(str).str.strip()
+
+    pairs_df["anchor_id"] = pairs_df["anchor_id"].astype(str).str.strip()
+    pairs_df["candidate_id"] = pairs_df["candidate_id"].astype(str).str.strip()
+    pairs_df["domain"] = pairs_df["domain"].astype(str).str.strip()
+
+    # Build project_id -> domain map
+    project_domain_map = dict(zip(projects_df["project_id"], projects_df["domain"]))
+
+    # Map real domains
+    pairs_df["anchor_domain_real"] = pairs_df["anchor_id"].map(project_domain_map)
+    pairs_df["candidate_domain_real"] = pairs_df["candidate_id"].map(project_domain_map)
+
+    # Detect invalid rows
+    invalid_rows = pairs_df[
+        (pairs_df["anchor_domain_real"].isna()) |
+        (pairs_df["candidate_domain_real"].isna()) |
+        (pairs_df["anchor_domain_real"] != pairs_df["candidate_domain_real"]) |
+        (pairs_df["domain"] != pairs_df["anchor_domain_real"]) |
+        (pairs_df["domain"] != pairs_df["candidate_domain_real"])
+    ]
+
+    if not invalid_rows.empty:
+        print("\nFound invalid same-domain pairs:")
+        print(
+            invalid_rows[
+                [
+                    "pair_id",
+                    "domain",
+                    "anchor_id",
+                    "candidate_id",
+                    "anchor_domain_real",
+                    "candidate_domain_real",
+                ]
+            ].head(10).to_string(index=False)
+        )
+        raise ValueError(
+            f"Pairs file violates same-domain شرط. Invalid rows found: {len(invalid_rows)}"
+        )
+
+
+# =========================
+# 3) Main
+# =========================
+def main():
+    # File existence checks
+    if not os.path.exists(TRAINING_DATA_PATH):
+        raise FileNotFoundError(f"Training pairs file not found: {TRAINING_DATA_PATH}")
+
+    if not os.path.exists(PROJECTS_DATA_PATH):
+        raise FileNotFoundError(f"Projects dataset not found: {PROJECTS_DATA_PATH}")
+
+    # Load files
+    df = pd.read_csv(TRAINING_DATA_PATH)
+    projects_df = pd.read_csv(PROJECTS_DATA_PATH)
+
+    # Required columns check
+    validate_required_columns(df, REQUIRED_PAIR_COLUMNS)
+
+    if "project_id" not in projects_df.columns or "domain" not in projects_df.columns:
+        raise ValueError("Projects dataset must contain: project_id, domain")
+
+    # 1) Labels check
+    validate_labels(df)
+
+    # 2) Split check
+    validate_splits(df)
+
+    # 3) Same-domain check
+    validate_same_domain_pairs(df, projects_df)
+
+    # Split data
+    train_df = df[df["split"] == "train"].copy()
+    val_df = df[df["split"] == "val"].copy()
+    test_df = df[df["split"] == "test"].copy()
+
+    if train_df.empty:
+        raise ValueError("No training rows found after filtering split == 'train'.")
+
+    # Build training examples
+    train_examples = build_examples(train_df)
+
+    # Info
+    print(f"Train pairs: {len(train_df)}")
+    print(f"Val pairs: {len(val_df)}")
+    print(f"Test pairs: {len(test_df)}")
+    print(f"Using base model: {BASE_MODEL}")
+    print("Labels check: PASSED")
+    print("Split check: PASSED")
+    print("Same-domain check: PASSED")
+
+    # Load base model
+    model = SentenceTransformer(BASE_MODEL)
+
+    # Dataloader + loss
+    train_dataloader = DataLoader(train_examples, shuffle=True, batch_size=BATCH_SIZE)
+    train_loss = losses.CosineSimilarityLoss(model)
+
+    # Create model directory
+    os.makedirs("model", exist_ok=True)
+
+    # Fine-tuning
+    model.fit(
+        train_objectives=[(train_dataloader, train_loss)],
+        epochs=EPOCHS,
+        warmup_steps=WARMUP_STEPS,
+        output_path=OUTPUT_MODEL_PATH,
+        show_progress_bar=True,
+    )
+
+    print(f"\nFine-tuning complete. Saved model to: {OUTPUT_MODEL_PATH}")
+
+
+if __name__ == "__main__":
+    main()
